@@ -4002,10 +4002,17 @@ impl OffsetGeometryCreation {
         );
         let ends = (distance(s, cs) < edge_tol && distance(e, ce) < edge_tol)
             || (distance(s, ce) < edge_tol && distance(e, cs) < edge_tol);
-        Ok(ends
-            && crate::offset::curve_on_surfaces::curve_on_surfaces(
-                k, old, edge_ivl, surfaces, edge_tol,
-            )?)
+        if !ends {
+            return Ok(false);
+        }
+        // (not upstream) the old edge on the candidate's own circle: keeping it is the
+        // candidate's geometry, which `MateEdges` installs uncertified where ends do not
+        // match, so the proof on both extended surfaces (interval bounds on their B-spline
+        // nets: thousands of segments, 0.3 s each for a drafted cylinder's rim) adds nothing
+        if same_circle(old, new, 0.5 * edge_tol) {
+            return Ok(true);
+        }
+        crate::offset::curve_on_surfaces::curve_on_surfaces(k, old, edge_ivl, surfaces, edge_tol)
     }
 
     /// [`Self::replace_edge_curves`], with `keep` choosing when a curve whose ends match the
@@ -9301,6 +9308,37 @@ fn uv_piece_in_domain(piece: &BSplineCurve, domain: &Extent2d) -> Result<PieceIn
     } else {
         PieceInDomain::Inside
     })
+}
+
+/// (not upstream) Whether `a` and `b` are circles that keep within `tol` of each other all
+/// round: centres, radii and the tilt of their planes over the radius summed below `tol`
+/// (each point of one is then within `tol` of the other's circle). Ellipses that are no
+/// circles, and curves of any other kind, are not compared.
+fn same_circle(a: &Curve, b: &Curve, tol: f64) -> bool {
+    let (a, b) = match (a.kind(), b.kind()) {
+        (CurveKind::Ellipse(a), CurveKind::Ellipse(b)) => (a, b),
+        // a B-spline that is the circle's own NURB form, exactly, is that circle
+        (CurveKind::BSpline(x), CurveKind::Ellipse(e))
+        | (CurveKind::Ellipse(e), CurveKind::BSpline(x)) => {
+            return (e.circle || e.radius_x == e.radius_y) && x.same_definition(&e.base);
+        }
+        _ => return false,
+    };
+    let round = |e: &Ellipse| e.circle || e.radius_x == e.radius_y;
+    if !(round(a) && round(b) && tol > 0.0) {
+        return false;
+    }
+    let (na, nb) = (a.position.z_axis(), b.position.z_axis());
+    let (la, lb) = (na.length(), nb.length());
+    if !(la > 0.0 && lb > 0.0) {
+        return false;
+    }
+    let tilt = na.cross(nb).length() / (la * lb);
+    let r = a.radius_x.abs().max(b.radius_x.abs());
+    let off = distance(a.position.origin(), b.position.origin())
+        + (a.radius_x.abs() - b.radius_x.abs()).abs()
+        + 2.0 * r * tilt;
+    off.is_finite() && off <= tol
 }
 
 #[cfg(test)]
