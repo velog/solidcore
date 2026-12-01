@@ -225,6 +225,46 @@ impl<T: Clone> core::ops::DerefMut for Shared<T> {
     }
 }
 
+/// (not upstream) The face arena's copy-on-write handle, as [`Shared`], for a query's
+/// snapshot: the snapshot's faces are the B-rep's own while they are shared, so their
+/// surfaces keep their owners and cache slots. The geometry's copy constructor would start
+/// every surface without them, so the first write of a shared handle gives its copy's
+/// surfaces both.
+#[derive(Debug, Clone, Default)]
+struct SharedFaces(Shared<Arena<FaceId, Face>>);
+
+impl SharedFaces {
+    fn copy(&self, share: bool) -> Self {
+        Self(self.0.copy(share))
+    }
+}
+
+impl core::ops::Deref for SharedFaces {
+    type Target = Arena<FaceId, Face>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for SharedFaces {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        if Arc::strong_count(&self.0 .0) > 1 {
+            let shared = self.0.share();
+            let mut copy = (*shared).clone();
+            for (id, face) in shared.iter() {
+                let original = face.surface.as_ref();
+                let surface = copy.get_mut(id).and_then(|f| f.surface.as_mut());
+                if let (Some(original), Some(surface)) = (original, surface) {
+                    surface.share_cache_slot_of(original);
+                    face::p2::RescueSurfaceOwner::new(original).restore(surface);
+                }
+            }
+            self.0 = Shared(Arc::new(copy));
+        }
+        &mut self.0
+    }
+}
+
 /// A dense store of `T` addressed by typed id `I`. Items are appended; an item can
 /// be removed (upstream's `delete` of a topology object, unit `topology.brep_p4`),
 /// which empties its slot for good: ids are never reused, so the ids of the other
@@ -759,17 +799,17 @@ pub(crate) fn scheme_owner_identity(
 ///   rollback, putting this B-rep back exactly as it was.
 #[derive(Debug)]
 pub struct Brep {
-    shells: Stamped<Arena<ShellId, Shell>>,
-    faces: Stamped<Arena<FaceId, Face>>,
-    loops: Stamped<Arena<LoopId, Loop>>,
+    shells: Stamped<Shared<Arena<ShellId, Shell>>>,
+    faces: Stamped<SharedFaces>,
+    loops: Stamped<Shared<Arena<LoopId, Loop>>>,
     edges: Stamped<Shared<Arena<EdgeId, Edge>>>,
-    vertices: Stamped<Arena<VertexId, Vertex>>,
-    regions: Stamped<Arena<RegionId, Region>>,
+    vertices: Stamped<Shared<Arena<VertexId, Vertex>>>,
+    regions: Stamped<Shared<Arena<RegionId, Region>>>,
     infinite_region: Stamped<Option<RegionId>>,
-    faceuses: Stamped<Arena<FaceuseId, Faceuse>>,
-    loopuses: Stamped<Arena<LoopuseId, Loopuse>>,
+    faceuses: Stamped<Shared<Arena<FaceuseId, Faceuse>>>,
+    loopuses: Stamped<Shared<Arena<LoopuseId, Loopuse>>>,
     edgeuses: Stamped<Shared<Arena<EdgeuseId, Edgeuse>>>,
-    vertexuses: Stamped<Arena<VertexuseId, Vertexuse>>,
+    vertexuses: Stamped<Shared<Arena<VertexuseId, Vertexuse>>>,
     /// `m_bValidateOnly`.
     validate_only: Stamped<bool>,
     /// `m_sThisZoneTol3d` (CO-PORTED by `topology.edgeuse_p2`): the B-rep's tolerance.
@@ -784,16 +824,16 @@ pub struct Brep {
     /// (`Region::in_brep`) that are not in it follow in arena order: that is upstream's
     /// `PostInsert` (append at the tail, before the head). Empty while the list is still
     /// in arena order (the head never moved past an append).
-    region_order: Stamped<Vec<RegionId>>,
+    region_order: Stamped<Shared<Vec<RegionId>>>,
     /// `m_pFaceListHead` (unit `topology.brep_p1`): the face list in its list order
     /// (every face record, once; an importer may reorder it). Upstream appends on
     /// `PostInsert` and unlinks on `Remove`: `remove_*_record` takes the id off this
     /// list and its siblings below, as `add_*_record` appends it.
-    face_list: Stamped<Vec<FaceId>>,
+    face_list: Stamped<Shared<Vec<FaceId>>>,
     /// `m_pEdgeListHead` (unit `topology.brep_p1`): the edge list in its list order.
-    edge_list: Stamped<Vec<EdgeId>>,
+    edge_list: Stamped<Shared<Vec<EdgeId>>>,
     /// `m_pVertexListHead` (unit `topology.brep_p1`): the vertex list in its list order.
-    vertex_list: Stamped<Vec<VertexId>>,
+    vertex_list: Stamped<Shared<Vec<VertexId>>>,
     /// `m_bEditingEnabled` (unit `topology.brep_p1`): the B-rep is being edited, so
     /// trimmed-surface caches skip the trimmed face data.
     editing_enabled: Stamped<bool>,
@@ -835,11 +875,11 @@ pub struct Brep {
     /// record producer provenance; they are never inferred from an opaque geometry
     /// owner.
     geometry_owner_keys:
-        Stamped<std::collections::BTreeMap<EntityRef, crate::geom::object::ObjectRef>>,
+        Stamped<Shared<std::collections::BTreeMap<EntityRef, crate::geom::object::ObjectRef>>>,
     /// `SmAObject::m_pAttributes` of the B-rep's topology objects: the caller's and the
     /// kernel's attributes on its faces, edges, ... (keyed by the B-rep-local
     /// [`loopuse::notify_ref`] identity of each entity). A clone copies them.
-    attributes: Stamped<AttributeStore>,
+    attributes: Stamped<Shared<AttributeStore>>,
     /// (not upstream) The tolerances a read's kept-trim cover raised
     /// ([`Brep::trim_cover_raises`]). A clone copies them.
     trim_cover_raises: Stamped<TrimCoverRaises>,
@@ -899,25 +939,25 @@ impl Brep {
         // a copy is another value: its fields take an origin of their own
         let origin = Origin::new();
         Self {
-            shells: Stamped::new((*self.shells).clone(), &origin),
-            faces: Stamped::new((*self.faces).clone(), &origin),
-            loops: Stamped::new((*self.loops).clone(), &origin),
+            shells: Stamped::new(self.shells.copy(share), &origin),
+            faces: Stamped::new(self.faces.copy(share), &origin),
+            loops: Stamped::new(self.loops.copy(share), &origin),
             edges: Stamped::new(self.edges.copy(share), &origin),
-            vertices: Stamped::new((*self.vertices).clone(), &origin),
-            regions: Stamped::new((*self.regions).clone(), &origin),
+            vertices: Stamped::new(self.vertices.copy(share), &origin),
+            regions: Stamped::new(self.regions.copy(share), &origin),
             infinite_region: Stamped::new(*self.infinite_region, &origin),
-            faceuses: Stamped::new((*self.faceuses).clone(), &origin),
-            loopuses: Stamped::new((*self.loopuses).clone(), &origin),
+            faceuses: Stamped::new(self.faceuses.copy(share), &origin),
+            loopuses: Stamped::new(self.loopuses.copy(share), &origin),
             edgeuses: Stamped::new(self.edgeuses.copy(share), &origin),
-            vertexuses: Stamped::new((*self.vertexuses).clone(), &origin),
+            vertexuses: Stamped::new(self.vertexuses.copy(share), &origin),
             validate_only: Stamped::new(*self.validate_only, &origin),
             tolerance: Stamped::new(*self.tolerance, &origin),
             key: Stamped::new(*self.key, &origin),
             region_list_head: Stamped::new(*self.region_list_head, &origin),
-            region_order: Stamped::new((*self.region_order).clone(), &origin),
-            face_list: Stamped::new((*self.face_list).clone(), &origin),
-            edge_list: Stamped::new((*self.edge_list).clone(), &origin),
-            vertex_list: Stamped::new((*self.vertex_list).clone(), &origin),
+            region_order: Stamped::new(self.region_order.copy(share), &origin),
+            face_list: Stamped::new(self.face_list.copy(share), &origin),
+            edge_list: Stamped::new(self.edge_list.copy(share), &origin),
+            vertex_list: Stamped::new(self.vertex_list.copy(share), &origin),
             editing_enabled: Stamped::new(*self.editing_enabled, &origin),
             model_size_estimate: Stamped::new(*self.model_size_estimate, &origin),
             large_small_size_ratio: Stamped::new(*self.large_small_size_ratio, &origin),
@@ -928,8 +968,8 @@ impl Brep {
             notify_identity: Stamped::new((*self.notify_identity).clone(), &origin),
             progress_tag: Stamped::new((*self.progress_tag).clone(), &origin),
             removals: Stamped::new((*self.removals).clone(), &origin),
-            geometry_owner_keys: Stamped::new((*self.geometry_owner_keys).clone(), &origin),
-            attributes: Stamped::new((*self.attributes).clone(), &origin),
+            geometry_owner_keys: Stamped::new(self.geometry_owner_keys.copy(share), &origin),
+            attributes: Stamped::new(self.attributes.copy(share), &origin),
             trim_cover_raises: Stamped::new((*self.trim_cover_raises).clone(), &origin),
         }
     }
@@ -1022,25 +1062,25 @@ impl Default for Brep {
     fn default() -> Self {
         let origin = Origin::new();
         Self {
-            shells: Stamped::new(Arena::default(), &origin),
-            faces: Stamped::new(Arena::default(), &origin),
-            loops: Stamped::new(Arena::default(), &origin),
+            shells: Stamped::new(Shared::default(), &origin),
+            faces: Stamped::new(SharedFaces::default(), &origin),
+            loops: Stamped::new(Shared::default(), &origin),
             edges: Stamped::new(Shared::default(), &origin),
-            vertices: Stamped::new(Arena::default(), &origin),
-            regions: Stamped::new(Arena::default(), &origin),
+            vertices: Stamped::new(Shared::default(), &origin),
+            regions: Stamped::new(Shared::default(), &origin),
             infinite_region: Stamped::new(None, &origin),
-            faceuses: Stamped::new(Arena::default(), &origin),
-            loopuses: Stamped::new(Arena::default(), &origin),
+            faceuses: Stamped::new(Shared::default(), &origin),
+            loopuses: Stamped::new(Shared::default(), &origin),
             edgeuses: Stamped::new(Shared::default(), &origin),
-            vertexuses: Stamped::new(Arena::default(), &origin),
+            vertexuses: Stamped::new(Shared::default(), &origin),
             validate_only: Stamped::new(false, &origin),
             tolerance: Stamped::new(ZONE_TOL_3D, &origin),
             key: Stamped::new(ObjectKey(0), &origin),
             region_list_head: Stamped::new(None, &origin),
-            region_order: Stamped::new(Vec::new(), &origin),
-            face_list: Stamped::new(Vec::new(), &origin),
-            edge_list: Stamped::new(Vec::new(), &origin),
-            vertex_list: Stamped::new(Vec::new(), &origin),
+            region_order: Stamped::new(Shared::default(), &origin),
+            face_list: Stamped::new(Shared::default(), &origin),
+            edge_list: Stamped::new(Shared::default(), &origin),
+            vertex_list: Stamped::new(Shared::default(), &origin),
             editing_enabled: Stamped::new(false, &origin),
             model_size_estimate: Stamped::new(USE_DEFAULT, &origin),
             large_small_size_ratio: Stamped::new(USE_DEFAULT, &origin),
@@ -1051,8 +1091,8 @@ impl Default for Brep {
             notify_identity: Stamped::new(IdentitySlot::default(), &origin),
             progress_tag: Stamped::new(topology::ProgressTag::default(), &origin),
             removals: Stamped::new(topology::RemovalLog::default(), &origin),
-            geometry_owner_keys: Stamped::new(std::collections::BTreeMap::new(), &origin),
-            attributes: Stamped::new(AttributeStore::default(), &origin),
+            geometry_owner_keys: Stamped::new(Shared::default(), &origin),
+            attributes: Stamped::new(Shared::default(), &origin),
             trim_cover_raises: Stamped::new(TrimCoverRaises::default(), &origin),
         }
     }
@@ -1231,10 +1271,10 @@ impl Brep {
 
     /// All producer-supplied geometry owner identities recorded on this B-rep.
     #[must_use]
-    pub(crate) const fn geometry_owner_keys(
+    pub(crate) fn geometry_owner_keys(
         &self,
     ) -> &std::collections::BTreeMap<EntityRef, crate::geom::object::ObjectRef> {
-        self.geometry_owner_keys.inner()
+        &self.geometry_owner_keys
     }
 
     /// Updates or clears the producer-supplied geometry owner identity of `entity`.
@@ -1293,15 +1333,10 @@ impl Brep {
     /// copy constructor would start every surface without cache or owner.
     #[must_use]
     pub fn clone_sharing_surface_caches(&self) -> Self {
-        let mut copy = self.copy(true);
-        for (id, face) in self.faces.iter() {
-            if let (Some(original), Ok(face_copy)) = (face.surface.as_ref(), copy.face_mut(id)) {
-                if let Some(surface) = face_copy.surface.as_mut() {
-                    Self::stand_surface_for(surface, original);
-                }
-            }
-        }
-        copy
+        // (not upstream) every arena is shared copy-on-write: the face arena's first write
+        // gives its copy's surfaces their owners and cache slots (`SharedFaces`), so a
+        // snapshot costs the same on any B-rep (on n faces it was O(n) per query)
+        self.copy(true)
     }
 
     /// Makes `copy`, a copy ([`Clone`]) of the face surface `original`, stand for it as the
@@ -2024,7 +2059,7 @@ impl Brep {
 
     /// Replaces the attribute store (keyed by [`loopuse::notify_ref`]).
     pub(crate) fn set_attributes(&mut self, attributes: AttributeStore) {
-        *self.attributes = attributes;
+        **self.attributes = attributes;
     }
 
     /// The serial a context issued this B-rep for its notifications, once one has
@@ -2502,6 +2537,61 @@ mod tests {
         // an unmatched end is a no-op
         b.end_surface_owner_cleared(g);
         assert!(!b.is_surface_owner_cleared(g));
+    }
+
+    /// (not upstream) A snapshot (`clone_sharing_surface_caches`) shares every arena until
+    /// one side writes: then the writer gets its own copy, the other side is unchanged, and
+    /// a snapshot's face surfaces still keep their owners and share their cache slots.
+    #[test]
+    fn a_snapshot_shares_the_arenas_until_a_write() {
+        use crate::geom::object::ObjectRef;
+        use crate::surface::plane::Plane;
+        let mut b = Brep::new();
+        let s = b.add_shell().unwrap();
+        let v = b.add_vertex(Vec3::ZERO).unwrap();
+        let f = b.add_face(s).unwrap();
+        let face_owner = ObjectRef {
+            type_code: face::p2::TYPE,
+            key: ObjectKey(u64::from(f.index())),
+        };
+        let mut surface = Surface::from(Plane::new(
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            crate::math::Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+        ));
+        surface.set_owner(Some(face_owner));
+        b.face_mut(f).unwrap().surface = Some(surface);
+        let faces = |b: &Brep| Arc::clone(&b.faces.inner().0 .0);
+        let vertices = |b: &Brep| Arc::clone(&b.vertices.inner().0);
+
+        let mut snapshot = b.clone_sharing_surface_caches();
+        assert!(Arc::ptr_eq(&faces(&b), &faces(&snapshot)));
+        assert!(Arc::ptr_eq(&vertices(&b), &vertices(&snapshot)));
+        assert!(Arc::ptr_eq(&b.face_list.inner().0, &snapshot.face_list.inner().0));
+
+        // a write to the snapshot copies only what it writes
+        snapshot.vertex_mut(v).unwrap().point = Vec3::X;
+        assert_eq!(b.vertex(v).unwrap().point, Vec3::ZERO);
+        assert_eq!(snapshot.vertex(v).unwrap().point, Vec3::X);
+        assert!(!Arc::ptr_eq(&vertices(&b), &vertices(&snapshot)));
+        assert!(Arc::ptr_eq(&faces(&b), &faces(&snapshot)));
+
+        // a written face arena keeps the surfaces' owners and cache slots
+        snapshot.face_mut(f).unwrap().tolerance = 0.5;
+        assert!(!Arc::ptr_eq(&faces(&b), &faces(&snapshot)));
+        let (orig, copy) = (
+            b.face(f).unwrap().surface.as_ref().unwrap(),
+            snapshot.face(f).unwrap().surface.as_ref().unwrap(),
+        );
+        assert_eq!(copy.owner(), Some(face_owner));
+        assert!(copy.shares_cache_slot_with(orig));
+        assert!((b.face(f).unwrap().tolerance - 0.5).abs() > 0.0);
+
+        // a plain copy shares nothing
+        let plain = b.copy(false);
+        assert!(!Arc::ptr_eq(&faces(&b), &faces(&plain)));
     }
 
     #[test]
