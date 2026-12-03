@@ -24,7 +24,12 @@
 //! A span is cut into 1, 2, 4, ... up to `2^LEVELS` pieces until every piece is bounded
 //! within the tolerance (as `fillet_section::certificate::gn_certify_span` cuts its spans);
 //! a piece end already farther than the tolerance from the rib ends the search, since no
-//! finer cut can bound the span within it.
+//! finer cut can bound the span within it. A piece over which the rib crosses a face's knot
+//! line of too low a continuity for the remainder ([`CONTINUITY`]) is cut about the
+//! crossing instead of at its middle ([`Rib::low_crossing`]): halving never brings the
+//! crossing to a piece's end, so the piece over it would be bounded by the centred form
+//! alone at every level (as `fillet_section`'s certificate puts a station wherever a foot
+//! crosses a knot line).
 //!
 //! Each face is enclosed as the surface the kernel evaluates ([`Face`]): NURBS data over
 //! every polynomial piece the box covers, hulled: across a knot line inside the box only
@@ -51,8 +56,8 @@ use crate::math::det;
 use core::cell::RefCell;
 
 use crate::blend::fillet_section::certificate::{
-    curve_derivs_over, knot_cuts, nurbs_partials_over_piece, nurbs_partials_over_piece_about,
-    partials_hull, NurbsCurve,
+    below_continuity, curve_derivs_over, knot_cuts, nurbs_partials_over_piece,
+    nurbs_partials_over_piece_about, partials_hull, NurbsCurve,
 };
 use crate::blend::fillet_section::definition_box::{
     definition_enclosable, definition_partials_over_box, gn_def_face_of, GnDefFace,
@@ -187,6 +192,13 @@ impl<'f> Face<'f> {
 }
 
 impl Face<'_> {
+    /// The face's NURBS data (a definition's net, which seeds its enclosure's feet).
+    fn net(&self) -> &Nurbs {
+        match self {
+            Face::Nurbs { net, .. } | Face::Definition { net, .. } => net,
+        }
+    }
+
     /// The part of the box `u x v` at which the kernel evaluates the face for a parameter
     /// in it: a face not evaluated past its knots (a plane) clamps a parameter to its
     /// domain, to the nearest value inside, so for it the box's part inside the domain (the
@@ -911,6 +923,134 @@ impl Rib<'_, '_> {
             .then(|| ds.into_iter().fold(0.0, f64::max))
     }
 
+    /// The rib's parameters on its faces at `t` (the Newton root `y` there): the fillet
+    /// surface's u and v, the end surface's u and v.
+    fn coordinates(&self, t: f64, [alpha, u, v]: [f64; 3]) -> [f64; 4] {
+        let sigma = self.sigma_unclipped(Ivl::from(t)).0.mid();
+        let (fu, fv) = if self.section == 0 {
+            (sigma, alpha)
+        } else {
+            (alpha, sigma)
+        };
+        [fu, fv, u, v]
+    }
+
+    /// A knot line strictly inside a face's domain that the rib crosses between the piece
+    /// ends `a` and `b` (by their Newton roots), where the face is continuous to less than
+    /// [`CONTINUITY`] ([`below_continuity`]): the coordinate ([`Self::coordinates`]) and the
+    /// line's knot, or `None`. Across such a line the face's second partials are not
+    /// enclosed over a box ([`cells`]), so a piece over it is bounded by the centred form
+    /// alone, whatever its width (the remainder needs `e'` continuous).
+    fn low_crossing(&self, a: &End, b: &End) -> Option<(usize, f64)> {
+        let (ca, cb) = (self.coordinates(a.t, a.y), self.coordinates(b.t, b.y));
+        for q in 0..4 {
+            let net = if q < 2 {
+                self.fillet.net()
+            } else {
+                self.end.net()
+            };
+            let (knots, p, n) = if q % 2 == 0 {
+                (&net.u, net.p, net.nu)
+            } else {
+                (&net.v, net.q, net.nv)
+            };
+            let (Ok(ip), Ok(in_)) = (isize::try_from(p), isize::try_from(n)) else {
+                continue;
+            };
+            let (first, last) = (knot(knots, ip), knot(knots, in_));
+            let (xa, xb) = (ca.get(q).copied()?, cb.get(q).copied()?);
+            let (lo, hi) = (xa.min(xb), xa.max(xb));
+            let mut prev = f64::NAN;
+            for &x in knots {
+                let inside = x > first && x < last && x > lo && x < hi && x != prev;
+                if inside && below_continuity(knots, p, x, CONTINUITY) {
+                    return Some((q, x));
+                }
+                prev = x;
+            }
+        }
+        None
+    }
+
+    /// The cuts of the piece between `a` and `b` about the rib's crossing of the knot line
+    /// `x` in the coordinate `q` ([`Self::low_crossing`]): the parameters (and the Newton
+    /// roots there) a sixteenth of the piece either side of the crossing that lie inside the
+    /// piece, the crossing found by regula falsi on the Newton roots (`solve`), or `None`
+    /// where a root is not found. The narrow piece about the crossing is bounded by the
+    /// centred form, which shrinks with its width; the pieces beside it lie on one side of
+    /// the line, where the remainder applies (any other cut is certified the same way: the
+    /// cuts only decide which pieces are tried).
+    fn cuts_about(
+        &self,
+        solve: &Solve<'_>,
+        a: &End,
+        b: &End,
+        q: usize,
+        x: f64,
+    ) -> Result<Option<Vec<(f64, [f64; 3])>>> {
+        let off = |t: f64, y: [f64; 3]| self.coordinates(t, y).get(q).map_or(f64::NAN, |c| c - x);
+        let lerp = |w: f64, y0: [f64; 3], y1: [f64; 3]| {
+            let mut g = y0;
+            for (gi, (&p0, &p1)) in g.iter_mut().zip(y0.iter().zip(&y1)) {
+                *gi = p0 + w * (p1 - p0);
+            }
+            g
+        };
+        let (mut t0, mut y0, mut f0) = (a.t, a.y, off(a.t, a.y));
+        let (mut t1, mut y1, mut f1) = (b.t, b.y, off(b.t, b.y));
+        if !(f0 * f1 < 0.0) {
+            return Ok(None);
+        }
+        // the Illinois variant: the end kept twice in a row has its value halved. The
+        // crossing is wanted well inside the narrow piece's sixteenth either side, not on
+        // the line itself: the bracket stops at a sixty-fourth of the piece
+        let delta = (b.t - a.t) / 16.0;
+        let mut kept = 0_i32;
+        let mut at = t0 - f0 * (t1 - t0) / (f1 - f0);
+        for _ in 0..12 {
+            self.kernel.check_cancelled(OP)?;
+            if t1 - t0 <= 0.25 * delta {
+                break;
+            }
+            let mut tc = t0 - f0 * (t1 - t0) / (f1 - f0);
+            if !(tc > t0 && tc < t1) {
+                tc = 0.5 * (t0 + t1);
+            }
+            let Some(yc) = solve(tc, lerp((tc - t0) / (t1 - t0), y0, y1))? else {
+                return Ok(None);
+            };
+            at = tc;
+            let fc = off(tc, yc);
+            if fc == 0.0 || !fc.is_finite() {
+                break;
+            }
+            if (fc < 0.0) == (f0 < 0.0) {
+                (t0, y0, f0) = (tc, yc, fc);
+                if kept < 0 {
+                    f1 *= 0.5;
+                }
+                kept = if kept < 0 { kept - 1 } else { -1 };
+            } else {
+                (t1, y1, f1) = (tc, yc, fc);
+                if kept > 0 {
+                    f0 *= 0.5;
+                }
+                kept = if kept > 0 { kept + 1 } else { 1 };
+            }
+        }
+        let mut cuts = Vec::new();
+        for tc in [at - delta, at + delta] {
+            if tc > a.t && tc < b.t {
+                let w = (tc - a.t) / (b.t - a.t);
+                let Some(yc) = solve(tc, lerp(w, a.y, b.y))? else {
+                    return Ok(None);
+                };
+                cuts.push((tc, yc));
+            }
+        }
+        Ok((!cuts.is_empty()).then_some(cuts))
+    }
+
     /// The certified bound of the span `[t0, t1]` (the roots `y0`, `y1` at its stations)
     /// within `tol` (module docs): a piece not bounded within `tol` is halved, at most
     /// `LEVELS` times; [`Bound::Over`] or [`Bound::Unenclosed`] where one is not bounded
@@ -951,11 +1091,27 @@ impl Rib<'_, '_> {
             match self.piece(&a, &b, mid, tol)? {
                 Some(d) if d <= tol => worst = worst.max(d),
                 _ if depth < LEVELS => {
-                    let Some(m) = self.end_at(t, mid)? else {
-                        return Ok(Bound::Unenclosed);
+                    // cut at the rib's crossing of a face's knot line of too low a
+                    // continuity for the remainder, where there is one: no halving at the
+                    // middle moves the crossing to a piece's end
+                    let cuts = match self.low_crossing(&a, &b) {
+                        Some((q, x)) => self.cuts_about(solve, &a, &b, q, x)?,
+                        None => None,
                     };
-                    pieces.push((m, b, depth + 1));
-                    pieces.push((a, m, depth + 1));
+                    let ts = cuts.unwrap_or_else(|| vec![(t, mid)]);
+                    let mut ends = vec![a];
+                    for (tc, yc) in ts {
+                        let Some(m) = self.end_at(tc, yc)? else {
+                            return Ok(Bound::Unenclosed);
+                        };
+                        ends.push(m);
+                    }
+                    ends.push(b);
+                    for pair in ends.windows(2).rev() {
+                        if let [p0, p1] = pair {
+                            pieces.push((*p0, *p1, depth + 1));
+                        }
+                    }
                 }
                 Some(_) => return Ok(Bound::Over),
                 None => return Ok(Bound::Unenclosed),

@@ -2393,6 +2393,112 @@ mod tests {
         }
     }
 
+    /// A surface of `tests/data/tangent_end_rib_graded_round.json`: its NURBS net (the points
+    /// stored as `(x w, y w, z w, w)`).
+    fn surface_of_data(s: &serde_json::Value) -> Surface {
+        let list = |key: &str| -> Vec<f64> {
+            s[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_f64().unwrap())
+                .collect()
+        };
+        let counts = |key: &str| -> Vec<usize> {
+            s[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| usize::try_from(x.as_u64().unwrap()).unwrap())
+                .collect()
+        };
+        let degree = |key: &str| usize::try_from(s[key].as_u64().unwrap()).unwrap();
+        let mut pts = Vec::new();
+        let mut weights = Vec::new();
+        for q in s["points"].as_array().unwrap() {
+            let c: Vec<f64> = q
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_f64().unwrap())
+                .collect();
+            pts.push(Point3::new(c[0] / c[3], c[1] / c[3], c[2] / c[3]));
+            weights.push(c[3]);
+        }
+        let (u_mult, v_mult) = (counts("u_mult"), counts("v_mult"));
+        let (u_knots, v_knots) = (list("u_knots"), list("v_knots"));
+        Surface::from(
+            BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                u_degree: degree("u_degree"),
+                v_degree: degree("v_degree"),
+                control_points: &pts,
+                form: BSplineSurfaceForm::Unspecified,
+                u_multiplicities: &u_mult,
+                v_multiplicities: &v_mult,
+                u_knots: &u_knots,
+                v_knots: &v_knots,
+                knot_type: KnotType::Unspecified,
+                weights: Some(&weights),
+                uv_domain: None,
+            })
+            .unwrap(),
+        )
+    }
+
+    /// The owner's fillet r1 of a round's floor arc (3DCadCraft's `fillet_tangent_rim`): its
+    /// rib on the ball, where the R4 round's floor arc ends tangent to it (contact order 2).
+    /// The r1 round's net has triple knots in its cubic direction (`C^0` by count), graded
+    /// toward the tangent end (`alpha0 + 0.004 2^k`), and the rib crosses each of those lines.
+    /// Across such a line a piece has no second partials enclosed (the remainder needs the
+    /// face `C^1`), and halving a piece at its middle never brings the crossing to a piece's
+    /// end: the piece over it was bounded by the centred form alone, over the tolerance at
+    /// every count up to 512 spans (in the part, with the ball's own surface, at 1024 too, and
+    /// the rib was refused as not certified, 1016 spans halved). The piece is cut about the
+    /// crossing: the rib is built at 128 spans (the first span next to the tangent end making
+    /// no claim, [`certificate::Bound::Open`]), within the tolerance of both surfaces.
+    #[test]
+    fn a_rib_crossing_the_knot_lines_of_a_graded_round_net_is_certified() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/tangent_end_rib_graded_round.json"
+        );
+        let data: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let point = |key: &str| {
+            let c: Vec<f64> = data[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_f64().unwrap())
+                .collect();
+            Point3::new(c[0], c[1], c[2])
+        };
+        let k = Kernel::default();
+        let (fillet, end) = (
+            surface_of_data(&data["fillet"]),
+            surface_of_data(&data["end"]),
+        );
+        let tol = data["tolerance"].as_f64().unwrap();
+        let rib = tangent_end_rib(
+            &k,
+            &fillet,
+            &end,
+            2,
+            point("tangent_end"),
+            point("other_end"),
+            None,
+            false,
+            tol,
+            0.0,
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        // 128 spans: 129 stations, two more control points for the interpolation's ends
+        let n = rib.curve_3d.number_control_points().unwrap();
+        assert!(n <= 131, "{n} control points");
+        let worst = farthest_off(&k, &rib, &fillet, &end);
+        assert!(worst <= tol, "{worst:e}");
+    }
+
     /// A rational 45-degree chamfer surface (`u_degree = 1`, `v_degree = 2`) on a vertical
     /// cylinder of radius `r`, spanning `[-10 deg, 80 deg]` in azimuth (`u = 0` on the cylinder
     /// at `z = -width`, `u = 1` at radius `r + width` on `z = 0`), together with the vertical
