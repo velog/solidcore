@@ -10759,11 +10759,11 @@ fn same_circle(a: &Curve, b: &Curve, tol: f64) -> bool {
         // a B-spline that is the circle's own NURB form, exactly, is that circle
         (CurveKind::BSpline(x), CurveKind::Ellipse(e))
         | (CurveKind::Ellipse(e), CurveKind::BSpline(x)) => {
-            return (e.circle || e.radius_x == e.radius_y) && x.same_definition(&e.base);
+            return (e.marked_circle() || e.radius_x == e.radius_y) && x.same_definition(&e.base);
         }
         _ => return false,
     };
-    let round = |e: &Ellipse| e.circle || e.radius_x == e.radius_y;
+    let round = |e: &Ellipse| e.marked_circle() || e.radius_x == e.radius_y;
     if !(round(a) && round(b) && tol > 0.0) {
         return false;
     }
