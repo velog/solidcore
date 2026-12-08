@@ -1284,6 +1284,13 @@ impl Ellipse {
         Extent1d::from_min_max(min, min + 360.0)
     }
 
+    /// (not upstream) The flag marking the ellipse as made as a circle, as the offset's rim
+    /// test reads it (`circle` is private to this crate since the offset became its own crate).
+    #[must_use]
+    pub const fn marked_circle(&self) -> bool {
+        self.circle
+    }
+
     /// True when the radii agree within the scaled zero (`IsCircle`).
     #[must_use]
     pub fn is_circle(&self) -> bool {
