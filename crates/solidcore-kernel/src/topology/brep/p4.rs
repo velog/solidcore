@@ -2040,7 +2040,8 @@ pub(crate) fn stitch_faces_with_identity(
 /// Pass-1 stitch for linear sweeps whose walls and caps are built from identical profile curves:
 /// matches vertices and edges strictly within `xsect_tol_3d` (no widening to `v1.tol + v2.tol`),
 /// without squeezing small profile edges, removing narrow walls, or splitting edges at nearby
-/// vertices. Keeps valid edges and parallel-wall gaps in `(tol, 2 * tol]` intact.
+/// vertices. Keeps valid edges and parallel-wall gaps in `(tol, 2 * tol]` intact. Its joins
+/// leave no cover pending (`Stitch::cover_joins`, not upstream).
 pub(crate) fn stitch_faces_exact_sweep(
     k: &mut Kernel,
     b: &mut Brep,
@@ -2059,6 +2060,7 @@ pub(crate) fn stitch_faces_exact_sweep(
     stitch.making_manifold_solid = true;
     stitch.remove_laminar_slivers = true;
     stitch.strict_tolerance = true;
+    stitch.cover_joins = false;
     do_stitching(k, b, &mut stitch, None, None)
 }
 

@@ -1067,6 +1067,14 @@ pub struct Stitch<'c> {
     /// The covers the running operation's joins left pending (not upstream, #18166;
     /// [`Stitch::finish_joins`]).
     pending_covers: Vec<JoinCover>,
+    /// Whether a join leaves its cover pending (#18166; default `true`). Off only for a
+    /// capped linear sweep's stitch ([`crate::topology::brep::p4::stitch_faces_exact_sweep`],
+    /// not upstream): its walls are made from the profile's curves and its caps from the same
+    /// curves moved along the sweep, so each join keeps a curve that lies on the faces it is
+    /// given to rounding. Proving it cost a bisection per whole-turn wall (the closed-form cone
+    /// bound leaves a whole turn to it), ~10 ms a hole: 2 s of a plate with 100 holes, 18 s of
+    /// one with 1024.
+    pub(crate) cover_joins: bool,
 }
 
 /// Not upstream (#18166): the cover one join leaves pending until its operation ends
@@ -1229,7 +1237,7 @@ impl<'c> Stitch<'c> {
     ) -> Result<()> {
         // (not upstream, #18166: the join's pending cover, taken before the glue deletes
         // `delete`; see `JoinCover`)
-        let pending = if keep == delete {
+        let pending = if keep == delete || !self.cover_joins {
             None
         } else {
             Some(Self::join_cover(b, keep, delete)?)
@@ -1438,6 +1446,7 @@ impl<'c> Stitch<'c> {
             strict_tolerance: false,
             report_gaps: None,
             pending_covers: Vec::new(),
+            cover_joins: true,
         }
     }
 
