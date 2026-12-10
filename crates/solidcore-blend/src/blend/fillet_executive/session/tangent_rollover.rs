@@ -165,6 +165,10 @@ enum Apart {
 /// section is solved at each cut, the edge's ends among them.
 const SAMPLES: u32 = 16;
 
+/// A round's index among the session's rounds, its solver, the rollover of each of its rails
+/// it decided and whether its ball's sections decided it ([`rails_wholly_past`]).
+type RoundRolls = (usize, FilletSolverId, [Option<Rollover>; 2], bool);
+
 /// What a solver rolls over with: its filleted edge, the face of each rail's edge use, each
 /// rail's signed offset and the tangency tolerance.
 struct Inputs {
@@ -260,6 +264,7 @@ impl FilletSession<'_> {
                 _ => None,
             })
             .collect();
+        let mut decisions: Vec<RoundRolls> = Vec::new();
         for (i, &id) in ids.iter().enumerate() {
             self.objects.solver_mut(id)?.base_mut().rollover_proof = RolloverProof::AfterTrace;
             let Some(inputs) = all_inputs.get(i).and_then(Option::as_ref) else {
@@ -295,7 +300,7 @@ impl FilletSession<'_> {
                 }
                 && sharp_far_edge(k, &*self.objects.target, inputs)?;
             let onto_edge_only = sharp && closed.is_some();
-            let rollovers = if let Some(rollovers) = closed.filter(|_| !sharp) {
+            let (rollovers, by_sections) = if let Some(rollovers) = closed.filter(|_| !sharp) {
                 // the section is every section only on a face beyond that is prismatic
                 // along the edge too; elsewhere the rolled rails are proved after the trace
                 // (a lone round's as on main)
@@ -306,12 +311,12 @@ impl FilletSession<'_> {
                 }
                 // the other round's band on the face this one rolls onto is compared
                 // with its rolled rail by the bands' check (#19242)
-                rollovers
+                (rollovers, false)
             } else if lone
                 && (self.executive.classify_only
                     || (!sharp && !edge_is_curved(k, &*self.objects.target, inputs.edge)?))
             {
-                [None, None]
+                ([None, None], false)
             } else {
                 // a round main leaves unrolled is probed on a copy: the probe's tests build edge
                 // uses' UV trims
@@ -347,15 +352,84 @@ impl FilletSession<'_> {
                         self.objects.rolled_ends_unbuilt.push((id, limit));
                     }
                 }
-                rails_wholly_past(k, on, solver, inputs, onto_edge_only)?
+                (
+                    rails_wholly_past(k, on, solver, inputs, onto_edge_only)?,
+                    true,
+                )
             };
+            decisions.push((i, id, rollovers, by_sections));
+        }
+        // a round of a chain rolled by its sections keeps its rail on the face it would roll
+        // off where a round meeting it at an end of its edge has a rail on that face that does
+        // not roll onto the same face: the two rails meet at the corner, and a rail traced on
+        // each side of the smooth edge put the corner's mate on two different surfaces' extensions
+        // (#16149's chain rollover: Fillet Corner Error 1001, "both need adjusting")
+        let kept: Vec<[Option<Rollover>; 2]> = decisions
+            .iter()
+            .map(|(i, _, rollovers, by_sections)| {
+                let mut rollovers = *rollovers;
+                if *by_sections {
+                    for (rail, slot) in rollovers.iter_mut().enumerate() {
+                        let Some(r) = *slot else { continue };
+                        if Self::neighbour_stays(
+                            *i,
+                            rail,
+                            r,
+                            &decisions,
+                            &all_inputs,
+                            ends.as_deref(),
+                        ) {
+                            *slot = None;
+                        }
+                    }
+                }
+                rollovers
+            })
+            .collect();
+        for ((_, id, _, _), rollovers) in decisions.iter().zip(kept) {
             for (rail, rollover) in rollovers.into_iter().enumerate() {
                 if let Some(rollover) = rollover {
-                    self.roll_rail_over(k, id, rail, rollover)?;
+                    self.roll_rail_over(k, *id, rail, rollover)?;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Whether a round of `decisions` other than round `i` meets round `i`'s edge at one of
+    /// its ends (`ends`, [`Self::rounds_ends`]) and blends the face `i`'s rail `rail` lies on
+    /// (`all_inputs`) without rolling from it onto `rollover`'s face. `false` where `ends` is
+    /// `None`.
+    fn neighbour_stays(
+        i: usize,
+        rail: usize,
+        rollover: Rollover,
+        decisions: &[RoundRolls],
+        all_inputs: &[Option<Inputs>],
+        ends: Option<&[Vec<VertexId>]>,
+    ) -> bool {
+        let (Some(ends), Some(Some(own))) = (ends, all_inputs.get(i)) else {
+            return false;
+        };
+        let (Some(own_ends), Some(&face)) = (ends.get(i), own.faces.get(rail)) else {
+            return false;
+        };
+        decisions.iter().any(|(j, _, rollovers, _)| {
+            if *j == i {
+                return false;
+            }
+            let (Some(other_ends), Some(Some(other))) = (ends.get(*j), all_inputs.get(*j)) else {
+                return false;
+            };
+            if !other_ends.iter().any(|v| own_ends.contains(v)) {
+                return false;
+            }
+            other
+                .faces
+                .iter()
+                .zip(rollovers)
+                .any(|(&f, r)| f == face && !matches!(r, Some(r) if r.face == rollover.face))
+        })
     }
 
     /// Whether the round `i` of a blend of several, of `ends` (each round's edge's vertices,
